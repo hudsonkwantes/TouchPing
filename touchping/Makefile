@@ -1,4 +1,4 @@
-TARGET = template
+TARGET = touchping
 OPT = -O2
 CPP_STANDARD = -std=gnu++17
 
