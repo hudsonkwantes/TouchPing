@@ -135,6 +135,27 @@ public:
         int xShift,
         int yShift
     ) {
+        RecordAt(
+            padEvents,
+            globalLength,
+            tilt,
+            xShift,
+            yShift,
+            tick
+        );
+    }
+
+    // Record into the step that global tick `atTick`
+    // maps to (used to quantize to the nearest step).
+
+    void RecordAt(
+        uint8_t padEvents,
+        int globalLength,
+        float tilt,
+        int xShift,
+        int yShift,
+        uint32_t atTick
+    ) {
 
         for(int target = 0;
             target < kBands;
@@ -157,7 +178,7 @@ public:
                 Wrap(target - yShift, kBands);
 
             const int localStep =
-                int(tick % uint32_t(length));
+                int(atTick % uint32_t(length));
 
             const int sourceStep =
                 Wrap(localStep - xShift, kSteps);

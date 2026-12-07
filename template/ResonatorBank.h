@@ -45,14 +45,102 @@ public:
     // Output gain
     static constexpr float kMasterGain = 2.0f;
 
-    static constexpr float kBandGain[kBands] = {
-        3.0f,
-        2.5f,
-        2.0f,
-        1.6f,
-        1.35f,
-        1.15f,
-        1.0f
+    // --------------------------------------------------------
+    // STRIKE LEVEL
+    // --------------------------------------------------------
+    //
+    // A resonant SVF struck by a short burst rings with an
+    // amplitude proportional to its frequency, so low voices
+    // came out far quieter than high ones. Each strike is
+    // scaled by the voice's CURRENT frequency to cancel that,
+    // then tilted so lows sit a little louder (ears need it).
+
+    // Strike = fixed-polarity pulse + some noise.
+    // The pulse makes every hit ring at a consistent level;
+    // the noise keeps slight hit-to-hit variation.
+    static constexpr float kPulseAmount = 1.0f;
+    static constexpr float kNoiseAmount = 0.35f;
+
+    // Frequency where the strike level is unchanged.
+    static constexpr float kStrikeRefHz = 1000.f;
+
+    // Low-end tilt: 0 = every voice rings equally,
+    // 0.3 = 55 Hz rings ~+7.5 dB louder than 1 kHz.
+    static constexpr float kLowTilt = 0.30f;
+
+    // Overall strike calibration (keeps ~1 kHz voices at
+    // their previous level).
+    static constexpr float kStrikeGain = 0.16f;
+
+    // ========================================================
+    // STRIKE RESONATOR
+    // ========================================================
+    //
+    // Same double-sampled Chamberlin SVF as daisysp::Svf
+    // (identical tuning and damping), minus its cubic
+    // limiter, which clamped LOW voices far harder than high
+    // ones. State is exposed so each hit can control the
+    // hidden ring left over from earlier hits.
+
+    struct Resonator {
+
+        float low = 0.f;
+        float band = 0.f;
+        float freq = 0.f;
+        float damp = 0.f;
+
+        float cachedRes = -1.f;
+        float cachedDamp = 0.f;
+
+        void SetFreq(float fc, float sr, float res) {
+
+            const float maxFc = sr / 3.f;
+
+            if(fc > maxFc)
+                fc = maxFc;
+
+            float x = fc / (sr * 2.f);
+
+            if(x > 0.25f)
+                x = 0.25f;
+
+            freq = 2.f * sinf(3.14159265359f * x);
+
+            if(res != cachedRes) {
+                cachedRes = res;
+                cachedDamp = 2.f * (1.f - powf(res, 0.25f));
+            }
+
+            float d = cachedDamp;
+            const float limit = 2.f / freq - freq * 0.5f;
+
+            if(limit < d) d = limit;
+            if(2.f < d) d = 2.f;
+
+            damp = d;
+        }
+
+        float Process(float in) {
+
+            float notch = in - damp * band;
+            low += freq * band;
+            float high = notch - low;
+            band += freq * high;
+
+            float out = 0.5f * band;
+
+            notch = in - damp * band;
+            low += freq * band;
+            high = notch - low;
+            band += freq * high;
+
+            return out + 0.5f * band;
+        }
+
+        void Scale(float k) {
+            low *= k;
+            band *= k;
+        }
     };
 
     // ========================================================
@@ -61,7 +149,14 @@ public:
 
     struct Band {
 
+        // External input resonator (original behaviour)
         daisysp::Svf filter;
+
+        // Internal strike resonator
+        Resonator strike;
+        float strikeOut = 0.f;
+        float strikePolarity = 1.f;
+
         Crush crush;
 
         // Frequency
@@ -96,6 +191,10 @@ public:
         // Crush
         float crushWeight = 0.f;
         float targetCrushWeight = 0.f;
+
+        // Strike level for the current hit
+        float strikeGain = 1.f;
+
     };
 
     // ========================================================
@@ -114,6 +213,9 @@ public:
 
     float baselineDecay = 0.45f;
     float stepDecayDepth = 0.f;
+
+    // External share of the excitation, from the last block.
+    float lastExternalGain = 0.f;
 
     uint32_t noiseState = 0xA341316Cu;
     uint32_t modulationCounter = 0;
@@ -195,12 +297,17 @@ public:
             b.filter.Init(sampleRate);
             b.filter.SetRes(kResonance);
 
+            b.strike = Resonator{};
+            b.strikeOut = 0.f;
+            b.strikePolarity = 1.f;
+
             b.crush.Init();
 
             b.frequency = frequencies[i];
             b.targetFrequency = frequencies[i];
 
             b.filter.SetFreq(b.frequency);
+            b.strike.SetFreq(b.frequency, sampleRate, kResonance);
 
             b.amplitude = 0.f;
 
@@ -344,22 +451,112 @@ public:
             EnvelopeCoefficient(seconds);
 
         // ----------------------------------------------------
-        // ATTACK
+        // ATTACK + HIDDEN RING
         // ----------------------------------------------------
 
-        b.attackRemaining = attackSamples;
-        b.attackTarget = level;
+        // The strike resonator keeps ringing (Q ~ 2000) long
+        // after the envelope closes. Left alone, a new hit
+        // lands on that hidden ring at a random phase and can
+        // partly cancel. So on every hit the ring is first
+        // scaled down to the level actually being heard.
 
-        b.attackIncrement =
-            (level - b.amplitude) /
-            float(attackSamples);
+        float strikeLevel = level;
+
+        if(lastExternalGain > 0.001f) {
+
+            // External input in use: the original envelope
+            // ramp (it gates the external resonance).
+            //
+            // A quieter retrigger (e.g. an echo) must never
+            // pull the envelope down: ramp only upward, and
+            // never below an attack already in progress.
+
+            float target = level;
+
+            if(b.amplitude > target)
+                target = b.amplitude;
+
+            if(b.attackRemaining > 0 &&
+               b.attackTarget > target)
+                target = b.attackTarget;
+
+            // Ring ends the ramp at today's audible level.
+            b.strike.Scale(
+                target > 0.f ? b.amplitude / target : 0.f
+            );
+
+            b.attackRemaining = attackSamples;
+            b.attackTarget = target;
+
+            b.attackIncrement =
+                (target - b.amplitude) /
+                float(attackSamples);
+        }
+        else {
+
+            // Internal only: fold the envelope into the ring
+            // and open the envelope fully. Output is exactly
+            // continuous, so no ramp is needed.
+            b.strike.Scale(b.amplitude);
+
+            b.amplitude = 1.f;
+            b.attackRemaining = 0;
+            b.attackTarget = 1.f;
+            b.attackIncrement = 0.f;
+
+            // The envelope used to carry velocity as well:
+            // keep the same velocity response.
+            strikeLevel = level * level;
+        }
 
         // ----------------------------------------------------
         // RETRIGGER
         // ----------------------------------------------------
 
-        b.excitation = level;
+        // Push in the direction the ring is already moving,
+        // so a retrigger never cancels what is sounding.
+        b.strikePolarity =
+            b.strike.band < 0.f ? -1.f : 1.f;
+
+        if(strikeLevel > b.excitation)
+            b.excitation = strikeLevel;
+
+        b.strikeGain = StrikeGain(b.frequency);
+
         b.pitchEnvelope = 1.f;
+    }
+
+    // ========================================================
+    // STRIKE GAIN
+    // ========================================================
+
+    // Burst-to-ring gain of the SVF is ~ f * |burst spectrum|.
+    // The burst is an exponential pulse, flat up to its corner
+    // frequency. Invert that, then apply the low-end tilt.
+
+    float StrikeGain(float frequency) const {
+
+        const float f = Clamp(frequency, 20.f, 18000.f);
+
+        const float tau =
+            kExcitationTime / 6.907755f;
+
+        const float corner =
+            1.f / (6.28318531f * tau);
+
+        const float rf = f / corner;
+        const float rr = kStrikeRefHz / corner;
+
+        const float response =
+            (f / kStrikeRefHz) *
+            sqrtf((1.f + rr * rr) / (1.f + rf * rf));
+
+        const float tilt = powf(
+            f / kStrikeRefHz,
+            -kLowTilt
+        );
+
+        return kStrikeGain * tilt / response;
     }
 
     // ========================================================
@@ -398,6 +595,8 @@ public:
 
         const float externalGain =
             1.f - internalGain;
+
+        lastExternalGain = externalGain;
 
         const bool updateFrequency =
             (modulationCounter++ & 15u) == 0u;
@@ -440,6 +639,7 @@ public:
                 );
 
                 b.filter.SetFreq(frequency);
+                b.strike.SetFreq(frequency, sampleRate, kResonance);
             }
 
             // ------------------------------------------------
@@ -456,7 +656,11 @@ public:
             // ------------------------------------------------
 
             const float internalExcitation =
-                GenerateNoise() * b.excitation;
+                (kPulseAmount +
+                 kNoiseAmount * GenerateNoise()) *
+                b.strikePolarity *
+                b.excitation *
+                b.strikeGain;
 
             b.excitation *= excitationCoefficient;
 
@@ -477,18 +681,23 @@ public:
             // INTERNAL / EXTERNAL CROSSFADE
             // ------------------------------------------------
 
-            const float excitationSignal =
-                internalExcitation * internalGain +
-                externalExcitation * externalGain;
-
             // ------------------------------------------------
             // SVF BANDPASS
             // ------------------------------------------------
 
-            b.filter.Process(excitationSignal);
+            // External: same filter and level as before.
+            b.filter.Process(
+                externalExcitation * externalGain
+            );
+
+            // Internal: own clean resonator.
+            b.strikeOut = b.strike.Process(
+                internalExcitation * internalGain
+            );
 
             const float filtered =
-                b.filter.Band();
+                b.filter.Band() +
+                b.strikeOut;
 
             // ------------------------------------------------
             // BODY SOFT CLIPPING
@@ -574,6 +783,7 @@ public:
             const float voice =
                 transformed * b.amplitude;
 
+
             // ------------------------------------------------
             // PERFORMANCE GATE
             // ------------------------------------------------
@@ -603,8 +813,7 @@ public:
             // ------------------------------------------------
 
             mix += voice *
-                b.gate *
-                kBandGain[i];
+                b.gate;
         }
 
         // ====================================================

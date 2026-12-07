@@ -129,6 +129,13 @@ static void AudioCallback(
     static float clickEnvelope = 0.f;
     static float clickFrequency = kClickFrequency;
 
+    // Voices already sounded by a late record press:
+    // skip their sequencer hit on the coming step.
+    static uint8_t suppressNextHit = 0;
+
+    // Voices played by hand while stopped.
+    static uint8_t stopAudible = 0;
+
     // ========================================================
     // CLOCK
     // ========================================================
@@ -141,6 +148,10 @@ static void AudioCallback(
             48000.f * 60.f /
             (bpm * 4.f) + 0.5f
         );
+
+    // One consistent snapshot per block.
+    const int length = ctlLength;
+    const float tilt = ctlTilt;
 
     const int transportMode =
         ctlTransport.load();
@@ -183,6 +194,8 @@ static void AudioCallback(
 
         triggerDelay.Clear();
         clickEnvelope = 0.f;
+
+        suppressNextHit = 0;
     }
 
     // ========================================================
@@ -200,6 +213,12 @@ static void AudioCallback(
 
         triggerDelay.Clear();
         clickEnvelope = 0.f;
+
+        suppressNextHit = 0;
+
+        // Sequence tails fade out on stop as before;
+        // only voices played by hand become audible.
+        stopAudible = 0;
     }
 
     previousTransport = transportMode;
@@ -236,10 +255,132 @@ static void AudioCallback(
     );
 
     // ========================================================
+    // MANUAL TRIGGERS
+    // ========================================================
+
+    // PLAY with Switch B centred, or STOP (any Switch B).
+
+    if(!recording &&
+       (!running || performanceMode == 0)) {
+
+        const uint8_t manual =
+            pendingManualEvents.exchange(0);
+
+        for(int b = 0; b < 7; ++b) {
+
+            if(!(manual & (1u << b)))
+                continue;
+
+            resonators.Excite(
+                b,
+                1.f,
+                1.f,
+                0
+            );
+
+            triggerDelay.Trigger(b, 1.f);
+        }
+
+        if(!running)
+            stopAudible |= manual;
+    }
+    else {
+
+        pendingManualEvents.store(0);
+    }
+
+    // ========================================================
+    // RECORD OVERDUB
+    // ========================================================
+
+    // Presses are quantized to the NEAREST step and sound
+    // immediately instead of waiting for the next step.
+
+    if(running && recording) {
+
+        const uint8_t events =
+            pendingRecordEvents.exchange(0);
+
+        if(events != 0) {
+
+            if(samplesIntoStep == 0) {
+
+                // The upcoming step fires at the start of
+                // this block: the sequencer plays it.
+                sequencer.Record(
+                    events,
+                    length,
+                    tilt,
+                    0,
+                    0
+                );
+            }
+            else {
+
+                // sequencer.tick is the step about to fire;
+                // tick - 1 is the step currently sounding.
+                const bool early =
+                    samplesIntoStep < samplesPerStep / 2u;
+
+                const uint32_t recordTick =
+                    early
+                        ? sequencer.tick - 1u
+                        : sequencer.tick;
+
+                sequencer.RecordAt(
+                    events,
+                    length,
+                    tilt,
+                    0,
+                    0,
+                    recordTick
+                );
+
+                for(int b = 0; b < 7; ++b) {
+
+                    if(!(events & (1u << b)))
+                        continue;
+
+                    const int bandLength =
+                        Sequencer::LengthForBand(
+                            b,
+                            length,
+                            tilt
+                        );
+
+                    const int localStep =
+                        bandLength > 0
+                            ? int(recordTick %
+                                  uint32_t(bandLength))
+                            : 0;
+
+                    resonators.Excite(
+                        b,
+                        1.f,
+                        1.f,
+                        localStep
+                    );
+
+                    triggerDelay.Trigger(b, 1.f);
+                }
+
+                // Rounded forward: already heard it,
+                // don't play it twice on the next step.
+                if(!early)
+                    suppressNextHit |= events;
+            }
+        }
+    }
+    else {
+
+        pendingRecordEvents.store(0);
+    }
+
+    // ========================================================
     // PERFORMANCE AUDIBILITY
     // ========================================================
 
-    uint8_t audible = 0;
+    uint8_t audible = stopAudible;
 
     const float fadeSeconds = 0.025f;
 
@@ -272,36 +413,6 @@ static void AudioCallback(
     }
 
     // ========================================================
-    // MANUAL TRIGGERS
-    // ========================================================
-
-    if(running && !recording &&
-       performanceMode == 0) {
-
-        const uint8_t manual =
-            pendingManualEvents.exchange(0);
-
-        for(int b = 0; b < 7; ++b) {
-
-            if(!(manual & (1u << b)))
-                continue;
-
-            resonators.Excite(
-                b,
-                1.f,
-                1.f,
-                0
-            );
-
-            triggerDelay.Trigger(b, 1.f);
-        }
-    }
-    else {
-
-        pendingManualEvents.store(0);
-    }
-
-    // ========================================================
     // AUDIO PROCESSING
     // ========================================================
 
@@ -324,31 +435,6 @@ static void AudioCallback(
         if(running) {
 
             if(samplesIntoStep == 0) {
-
-                // --------------------------------------------
-                // RECORD OVERDUB
-                // --------------------------------------------
-
-                if(recording) {
-
-                    const uint8_t events =
-                        pendingRecordEvents.exchange(0);
-
-                    if(events != 0) {
-
-                        sequencer.Record(
-                            events,
-                            ctlLength,
-                            ctlTilt,
-                            0,
-                            0
-                        );
-                    }
-                }
-                else {
-
-                    pendingRecordEvents.store(0);
-                }
 
                 // --------------------------------------------
                 // CURRENT STEP
@@ -382,11 +468,13 @@ static void AudioCallback(
 
                 const uint8_t hits =
                     sequencer.Advance(
-                        ctlLength,
-                        ctlTilt,
+                        length,
+                        tilt,
                         0,
                         0
-                    );
+                    ) & uint8_t(~suppressNextHit);
+
+                suppressNextHit = 0;
 
                 // --------------------------------------------
                 // ORIGINAL TRIGGERS
@@ -397,19 +485,19 @@ static void AudioCallback(
                     if(!(hits & (1u << b)))
                         continue;
 
-                    const int length =
+                    const int bandLength =
                         Sequencer::LengthForBand(
                             b,
-                            ctlLength,
-                            ctlTilt
+                            length,
+                            tilt
                         );
 
-                    if(length <= 0)
+                    if(bandLength <= 0)
                         continue;
 
                     const int localStep = int(
                         currentTick %
-                        uint32_t(length)
+                        uint32_t(bandLength)
                     );
 
                     resonators.Excite(
@@ -434,8 +522,9 @@ static void AudioCallback(
         // DELAYED TRIGGER EVENTS
         // ----------------------------------------------------
 
-        if(running) {
-
+        // Runs in STOP too, so hand-played hits echo.
+        // Sequence echoes are cleared on stop.
+        {
             float echoVelocities[7];
 
             triggerDelay.Process(
@@ -447,20 +536,18 @@ static void AudioCallback(
                 if(echoVelocities[b] <= 0.f)
                     continue;
 
-                const int length =
+                const int bandLength =
                     Sequencer::LengthForBand(
                         b,
-                        ctlLength,
-                        ctlTilt
+                        length,
+                        tilt
                     );
 
-                if(length <= 0)
-                    continue;
-
-                const int localStep = int(
-                    sequencer.tick %
-                    uint32_t(length)
-                );
+                const int localStep =
+                    bandLength > 0
+                        ? int(sequencer.tick %
+                              uint32_t(bandLength))
+                        : 0;
 
                 resonators.Excite(
                     b,
@@ -583,6 +670,7 @@ static void AudioCallback(
             weights.crush
         );
     }
+
 }
 
 // ============================================================
@@ -614,6 +702,7 @@ int main(void)
         touch.Process();
         System::Delay(3);
     }
+
 
     hw.StartAudio(AudioCallback);
 
@@ -811,8 +900,10 @@ int main(void)
         // ====================================================
 
         else if(newTransport ==
+                    Transport::STOP ||
+                (newTransport ==
                     Transport::PLAY &&
-                performanceMode == 0) {
+                 performanceMode == 0)) {
 
             if(newPresses != 0) {
 
@@ -920,6 +1011,7 @@ int main(void)
         hw.SetLed(
             newTransport != Transport::STOP
         );
+
 
         System::Delay(3);
     }
