@@ -1,13 +1,13 @@
 .DEFAULT_GOAL := all
 
 all:
-	$(MAKE) -C template
+	$(MAKE) -C touchping
 
 clean:
-	$(MAKE) -C template clean
+	$(MAKE) -C touchping clean
 
 program-dfu:
-	$(MAKE) -C template program-dfu
+	$(MAKE) -C touchping program-dfu
 
 libs:
 	$(MAKE) -C lib/libDaisy -j4
