@@ -141,7 +141,7 @@ static void AudioCallback(
     // ========================================================
 
     const float bpm =
-        Clamp(ctlBpm, 30.f, 240.f);
+        Clamp(ctlBpm, 40.f, 240.f);
 
     const uint32_t samplesPerStep =
         uint32_t(
@@ -979,7 +979,7 @@ int main(void)
 
             if(lastTap &&
                elapsed >= 250u &&
-               elapsed <= 2000u) {
+               elapsed <= 1500u) {
 
                 const float instant =
                     60000.f / float(elapsed);
@@ -990,7 +990,7 @@ int main(void)
 
                 ctlBpm = Clamp(
                     filteredBpm,
-                    30.f,
+                    40.f,
                     240.f
                 );
             }

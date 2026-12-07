@@ -36,7 +36,7 @@ A filter bank designed for experimental percussion, polymetric rhythms and spect
 | **P01** | RESET | Hold for 2 seconds to reset the instrument. |
 | **P02** | SHIFT | TBD. Feedback is welcome on how a shift function could help. |
 | **P10** | CLICK | Toggles the click track to aid recording. |
-| **P11** | TAP TEMPO | Sets the tempo, indicated by the LED. Range 30 to 240 BPM. |
+| **P11** | TAP TEMPO | Sets the tempo, indicated by the LED. Range 40 to 240 BPM. |
 
 ---
 
