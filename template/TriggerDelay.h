@@ -1,55 +1,100 @@
 #pragma once
 
-#include "FrequencyDistribution.h"
-
 #include <cstdint>
 #include <cmath>
+
+// ============================================================
+// TRIGGER DELAY
+// ============================================================
+//
+// Clock-synchronized trigger echo.
+//
+// S33: Feedback       = 1 to 4 repeats
+// S34: Delay Time     = OFF, 1/32, 1/16, 1/8, 1/4
+//
+// All seven voices share one delay interval.
+//
+// Each echo retriggers its resonator.
+// No audio buffering.
+// No modification of recorded sequences.
+//
+// ============================================================
 
 class TriggerDelay {
 public:
 
     static constexpr int kVoices = 7;
+
+    static constexpr int kMaxEchoes = 8;
+
+    // Each voice can hold multiple pending echoes.
     static constexpr int kEventsPerVoice = 16;
 
     static constexpr float kSampleRate = 48000.f;
 
-    static constexpr int kMaxEchoes = 8;
+    // Each repeat retains 50% of the previous velocity.
+    static constexpr float kEchoAttenuation = 0.50f;
 
-    static constexpr float kPi =
-        3.14159265358979323846f;
+    // Small tolerance for analog control noise.
+    static constexpr float kOffThreshold = 0.008f;
 
-    // Echoes progressively weaken.
-    static constexpr float kEchoAttenuation = 0.78f;
+    // ========================================================
+    // EVENT
+    // ========================================================
 
     struct Event {
+
         uint32_t remaining = 0;
+
         float velocity = 0.f;
+
         bool active = false;
     };
 
+    // ========================================================
+    // STATE
+    // ========================================================
+
     Event events[kVoices][kEventsPerVoice]{};
 
-    float delaySamples[kVoices]{};
-
-    bool affected[kVoices]{};
-
     bool enabled = false;
+
     int echoCount = 1;
+
+    uint32_t delaySamples = 6000;
 
     // ========================================================
     // UTILITIES
     // ========================================================
 
-    static float Clamp(float x, float lo, float hi) {
-        return x < lo ? lo : (x > hi ? hi : x);
-    }
+    static float Clamp(
+        float x,
+        float lo,
+        float hi
+    ) {
 
-    static float Lerp(float a, float b, float t) {
-        return a + (b - a) * t;
+        return x < lo
+            ? lo
+            : (x > hi ? hi : x);
     }
 
     // ========================================================
-    // RESET
+    // INITIALIZATION
+    // ========================================================
+
+    void Init() {
+
+        Clear();
+
+        enabled = false;
+
+        echoCount = 1;
+
+        delaySamples = 6000;
+    }
+
+    // ========================================================
+    // CLEAR PENDING ECHOES
     // ========================================================
 
     void Clear() {
@@ -65,42 +110,47 @@ public:
         }
     }
 
-    void Init() {
-
-        Clear();
-
-        enabled = false;
-        echoCount = 1;
-
-        for(int v = 0; v < kVoices; ++v) {
-
-            affected[v] = false;
-            delaySamples[v] = 6000.f;
-        }
-    }
-
     // ========================================================
     // CONFIGURATION
     // ========================================================
 
+    // The fourth argument is retained for compatibility
+    // with the existing main.cpp.
+    //
+    // Frequency distribution no longer affects delay.
+
     void Configure(
-        float distribution,
+        float delayControl,
         float feedback,
         float bpm,
         float frequencyDistribution
     ) {
 
-        distribution =
-            Clamp(distribution, 0.f, 1.f);
+        (void)frequencyDistribution;
 
-        feedback =
-            Clamp(feedback, 0.f, 1.f);
+        delayControl = Clamp(
+            delayControl,
+            0.f,
+            1.f
+        );
 
-        bpm =
-            Clamp(bpm, 30.f, 240.f);
+        feedback = Clamp(
+            feedback,
+            0.f,
+            1.f
+        );
 
-        // A small tolerance for analog control noise.
-        if(distribution <= 0.008f) {
+        bpm = Clamp(
+            bpm,
+            30.f,
+            240.f
+        );
+
+        // ====================================================
+        // DELAY OFF
+        // ====================================================
+
+        if(delayControl <= kOffThreshold) {
 
             if(enabled)
                 Clear();
@@ -112,130 +162,77 @@ public:
 
         enabled = true;
 
-        // Feedback always begins at ONE echo.
+        // ====================================================
+        // FEEDBACK: 1 TO 4 ECHOES
+        // ====================================================
+
         echoCount = 1 + int(
             feedback * float(kMaxEchoes - 1)
             + 0.5f
         );
 
-        // One sixteenth-note reference interval.
-        const float referenceSamples =
-            kSampleRate * 60.f / (bpm * 4.f);
+        if(echoCount < 1)
+            echoCount = 1;
 
-        // Current frequencies of the seven bands.
-        float frequencies[kVoices];
+        if(echoCount > kMaxEchoes)
+            echoCount = kMaxEchoes;
 
-        FrequencyDistribution::Calculate(
-            frequencyDistribution,
-            frequencies
+        // ====================================================
+        // CLOCK-SYNCHRONIZED DELAY TIME
+        // ====================================================
+
+        // Duration of one quarter note in samples.
+        const float quarterNoteSamples =
+            kSampleRate * 60.f / bpm;
+
+        float division = 0.25f;
+
+        // ----------------------------------------------------
+        // 1/32 NOTE
+        // ----------------------------------------------------
+
+        if(delayControl < 0.25f) {
+
+            division = 0.125f;
+        }
+
+        // ----------------------------------------------------
+        // 1/16 NOTE
+        // ----------------------------------------------------
+
+        else if(delayControl < 0.50f) {
+
+            division = 0.25f;
+        }
+
+        // ----------------------------------------------------
+        // 1/8 NOTE
+        // ----------------------------------------------------
+
+        else if(delayControl < 0.75f) {
+
+            division = 0.5f;
+        }
+
+        // ----------------------------------------------------
+        // 1/4 NOTE
+        // ----------------------------------------------------
+
+        else {
+
+            division = 1.f;
+        }
+
+        delaySamples = uint32_t(
+            quarterNoteSamples * division + 0.5f
         );
 
-        // ----------------------------------------------------
-        // MOVING SPECTRAL EMPHASIS
-        // ----------------------------------------------------
-
-        // As the slider increases, the centre
-        // travels from lower to higher bands.
-        //
-        // A Gaussian distribution provides a
-        // narrow emphasis, similar to Character.
-
-        const float centreHz =
-            80.f * powf(
-                6000.f / 80.f,
-                distribution
-            );
-
-        float weights[kVoices]{};
-
-        for(int v = 0; v < kVoices; ++v) {
-
-            const float frequency =
-                Clamp(
-                    frequencies[v],
-                    20.f,
-                    18000.f
-                );
-
-            const float distance =
-                log2f(frequency / centreHz);
-
-            const float width = 1.15f;
-
-            const float normalized =
-                distance / width;
-
-            weights[v] = expf(
-                -0.5f *
-                normalized *
-                normalized
-            );
-        }
-
-        // ----------------------------------------------------
-        // ISOLATE THREE STRONGEST VOICES
-        // ----------------------------------------------------
-
-        bool selected[kVoices]{};
-
-        for(int n = 0; n < 3; ++n) {
-
-            int best = -1;
-            float bestWeight = -1.f;
-
-            for(int v = 0; v < kVoices; ++v) {
-
-                if(!selected[v] &&
-                   weights[v] > bestWeight) {
-
-                    best = v;
-                    bestWeight = weights[v];
-                }
-            }
-
-            if(best >= 0)
-                selected[best] = true;
-        }
-
-        float maximum = 0.f;
-
-        for(int v = 0; v < kVoices; ++v) {
-
-            if(weights[v] > maximum)
-                maximum = weights[v];
-        }
-
-        // ----------------------------------------------------
-        // DISTRIBUTE DELAY TIMES
-        // ----------------------------------------------------
-
-        for(int v = 0; v < kVoices; ++v) {
-
-            affected[v] = selected[v];
-
-            if(!selected[v] || maximum <= 0.f)
-                continue;
-
-            const float emphasis =
-                weights[v] / maximum;
-
-            // High emphasis produces faster echoes.
-            // Lower emphasis produces slower echoes.
-            //
-            // Slider movement increases the spread.
-            const float ratio = Lerp(
-                2.f,
-                0.25f,
-                emphasis * distribution
-            );
-
-            delaySamples[v] =
-                referenceSamples * ratio;
-        }
+        if(delaySamples < 1)
+            delaySamples = 1;
     }
 
     // ========================================================
-    // SCHEDULE AN ECHO
+    // SCHEDULE EVENT
     // ========================================================
 
     void Schedule(
@@ -256,15 +253,17 @@ public:
             if(!event.active) {
 
                 event.remaining = delay;
+
                 event.velocity = velocity;
+
                 event.active = true;
 
                 return;
             }
         }
 
-        // Queue full: discard additional echoes.
-        // This prevents unbounded event accumulation.
+        // Queue full:
+        // Discard excess events to prevent overload.
     }
 
     // ========================================================
@@ -282,31 +281,38 @@ public:
         if(voice < 0 || voice >= kVoices)
             return;
 
-        if(!affected[voice])
-            return;
-
         float echoVelocity = velocity;
 
-        const uint32_t interval =
-            uint32_t(
-                delaySamples[voice] + 0.5f
-            );
+        // ====================================================
+        // GENERATE FEEDBACK REPEATS
+        // ====================================================
 
         for(int n = 1; n <= echoCount; ++n) {
 
+            // Progressively reduce trigger velocity.
             echoVelocity *= kEchoAttenuation;
+
+            // Each successive repeat occurs one
+            // additional delay interval later.
+            const uint32_t eventDelay =
+                delaySamples * uint32_t(n);
 
             Schedule(
                 voice,
-                interval * uint32_t(n),
+                eventDelay,
                 echoVelocity
             );
         }
     }
 
     // ========================================================
-    // PROCESS SCHEDULED TRIGGERS
+    // PROCESS DELAYED TRIGGERS
     // ========================================================
+
+    // Called once per audio sample.
+    //
+    // Returns the velocity of any echo that
+    // needs to fire on this sample.
 
     void Process(float* velocities) {
 
@@ -315,6 +321,10 @@ public:
 
         if(!enabled)
             return;
+
+        // ====================================================
+        // PROCESS EACH VOICE
+        // ====================================================
 
         for(int v = 0; v < kVoices; ++v) {
 
@@ -327,20 +337,28 @@ public:
                 if(!event.active)
                     continue;
 
+                // --------------------------------------------
+                // COUNT DOWN
+                // --------------------------------------------
+
                 if(event.remaining > 0)
                     --event.remaining;
 
+                // --------------------------------------------
+                // FIRE ECHO
+                // --------------------------------------------
+
                 if(event.remaining == 0) {
 
-                    // If two echoes coincide, use the
-                    // stronger velocity rather than
-                    // retriggering twice in one sample.
+                    // If multiple echoes coincide,
+                    // retain the strongest velocity.
                     if(event.velocity > velocities[v]) {
 
                         velocities[v] =
                             event.velocity;
                     }
 
+                    // Remove event after firing.
                     event.active = false;
                 }
             }

@@ -35,7 +35,7 @@ static volatile float ctlStepDecay = 0.f;
 static volatile float ctlFrequencyDistribution = 0.f;
 static volatile float ctlCharacter = 0.f;
 
-// S32: 0 = external, 1 = internal
+// 0 = external, 1 = internal
 static volatile float ctlInputMix = 1.f;
 
 // ============================================================
@@ -154,7 +154,6 @@ static void AudioCallback(
     const bool clickEnabled =
         ctlClickEnabled.load();
 
-    // S32 input crossfade
     const float inputMix =
         Clamp(ctlInputMix, 0.f, 1.f);
 
@@ -242,7 +241,6 @@ static void AudioCallback(
 
     uint8_t audible = 0;
 
-    // Fixed short fades for momentary modes
     const float fadeSeconds = 0.025f;
 
     if(recording) {
@@ -414,7 +412,6 @@ static void AudioCallback(
                         uint32_t(length)
                     );
 
-                    // Trigger the resonator envelope
                     resonators.Excite(
                         b,
                         1.f,
@@ -422,7 +419,6 @@ static void AudioCallback(
                         localStep
                     );
 
-                    // Schedule trigger echoes
                     triggerDelay.Trigger(
                         b,
                         1.f
@@ -466,7 +462,6 @@ static void AudioCallback(
                     uint32_t(length)
                 );
 
-                // Fresh excitation from each echo
                 resonators.Excite(
                     b,
                     echoVelocities[b],
@@ -480,21 +475,12 @@ static void AudioCallback(
         // EXTERNAL AUDIO INPUT
         // ====================================================
 
-        // Read the incoming audio from channel 0.
-        // The signal is distributed across all 7 SVFs.
-
         const float externalAudio =
             in[0][i];
 
         // ====================================================
         // RESONATOR PROCESSING
         // ====================================================
-
-        // S32 determines the source mixture:
-        //
-        // 0   = 100% external
-        // 0.5 = 50% internal / 50% external
-        // 1   = 100% internal
 
         float output =
             resonators.Process(
@@ -668,39 +654,18 @@ int main(void)
         ctlFrequencyDistribution =
             touch.knobs().s30();
 
-        // S31: Global Decay
-        ctlDecay =
+        // S31: External / Internal Mix
+        // CCW = External, CW = Internal
+        ctlInputMix =
             touch.knobs().s31();
 
-        // S32: Internal / External Mix
-        //
-        // CCW = External
-        // CW  = Internal
-
-        ctlInputMix =
+        // S32: Global Decay
+        ctlDecay =
             touch.knobs().s32();
 
         // Left slider: Character
         ctlCharacter =
             touch.knobs().LeftFader();
-
-        // ====================================================
-        // SEQUENCER CONTROLS
-        // ====================================================
-
-        // S34: Global Sequence Length
-        ctlLength = Round(
-            Clamp(
-                touch.knobs().s34(),
-                0.f,
-                1.f
-            ) * 16.f
-        );
-
-        // S35: Tilt
-        ctlTilt = Bipolar(
-            touch.knobs().s35()
-        );
 
         // ====================================================
         // TRIGGER DELAY CONTROLS
@@ -710,10 +675,28 @@ int main(void)
         ctlFeedback =
             touch.knobs().s33();
 
-        // Right slider: Delay-time distribution
-        // 0 = no delay
+        // S34: Trigger Delay Distribution
+        // Temporary until delay redesign
         ctlDelayDistribution =
-            touch.knobs().RightFader();
+            touch.knobs().s34();
+
+        // ====================================================
+        // SEQUENCER CONTROLS
+        // ====================================================
+
+        // S35: Global Sequence Length
+        ctlLength = Round(
+            Clamp(
+                touch.knobs().s35(),
+                0.f,
+                1.f
+            ) * 16.f
+        );
+
+        // Right slider: Tilt
+        ctlTilt = Bipolar(
+            touch.knobs().RightFader()
+        );
 
         // ====================================================
         // TRANSPORT SWITCH A
